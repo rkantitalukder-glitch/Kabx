@@ -87,7 +87,7 @@ fun ExtensionsScreen(
   extensions: List<InstalledExtension>,
   selectedPopupExtension: InstalledExtension?,
   onInstallExtensionUri: (android.net.Uri) -> Unit,
-  onToggleExtension: (String) -> Unit,
+  onToggleExtension: (String, Boolean) -> Unit,
   onRemoveExtension: (String) -> Unit,
   onOpenPopup: (InstalledExtension) -> Unit,
   onClosePopup: () -> Unit,
@@ -237,7 +237,7 @@ fun ExtensionsScreen(
         items(extensions, key = { it.id }) { ext ->
           ExtensionItemCard(
             ext = ext,
-            onToggle = { onToggleExtension(ext.id) },
+            onToggle = { enabled -> onToggleExtension(ext.id, enabled) },
             onOpenSettings = { onOpenPopup(ext) },
             onOpenFiles = { selectedFilesExtension = ext },
             onRemove = {
@@ -270,7 +270,7 @@ fun ExtensionsScreen(
 @Composable
 private fun ExtensionItemCard(
   ext: InstalledExtension,
-  onToggle: () -> Unit,
+  onToggle: (Boolean) -> Unit,
   onOpenSettings: () -> Unit,
   onOpenFiles: () -> Unit,
   onRemove: () -> Unit,
@@ -377,7 +377,7 @@ private fun ExtensionItemCard(
 
       Switch(
         checked = ext.enabled,
-        onCheckedChange = { onToggle() },
+        onCheckedChange = { checked -> onToggle(checked) },
         colors =
           SwitchDefaults.colors(
             checkedThumbColor = Color(0xFF06291D),
@@ -450,7 +450,7 @@ private fun ExtensionItemCard(
           modifier = Modifier.size(18.dp),
         )
         Spacer(modifier = Modifier.width(6.dp))
-        Text("Settings", style = MaterialTheme.typography.labelLarge)
+        Text("Open Popup", style = MaterialTheme.typography.labelLarge)
       }
 
       OutlinedButton(
@@ -558,9 +558,13 @@ private fun ExtensionPopupDialog(
             overflow = TextOverflow.Ellipsis,
           )
           Text(
-            text = "Changes sync live to all 4 tabs",
+            text =
+              if (!ext.popupPath.isNullOrBlank()) "https://ext-assets.local/${ext.id}/${ext.popupPath}"
+              else "Changes sync live to all 4 tabs",
             style = MaterialTheme.typography.labelSmall,
             color = NeonGreen,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
           )
         }
         IconButton(

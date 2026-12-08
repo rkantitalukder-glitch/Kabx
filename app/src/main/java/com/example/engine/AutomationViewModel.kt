@@ -1,11 +1,20 @@
 package com.example.engine
 
+import android.annotation.SuppressLint
 import android.app.Application
 import android.content.Intent
 import android.net.Uri
+import android.webkit.ConsoleMessage
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
 import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import com.example.model.CountryOption
 import com.example.model.InstalledExtension
 import com.example.model.LogLine
@@ -24,14 +33,15 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
   val vaultRepo = VaultRepository(application)
   val extensionRepo = ExtensionRepository(application)
   val extHelper = ExtensionInjectionHelper(application, extensionRepo)
-  val tabBridge = TabRuntimeBridge(application, vaultRepo, extHelper)
+  val extensionManager = ExtensionManager(application)
+  val tabBridge = TabRuntimeBridge(application, vaultRepo, extHelper, extensionManager)
 
   val tabStates: StateFlow<List<TabSlotState>> = tabBridge.tabStates
   val logs: StateFlow<List<LogLine>> = tabBridge.logs
   val vaultAccounts: StateFlow<List<VaultAccount>> = vaultRepo.accounts
   val password: StateFlow<String> = vaultRepo.password
   val country: StateFlow<CountryOption> = vaultRepo.country
-  val extensions: StateFlow<List<InstalledExtension>> = extensionRepo.extensions
+  val extensions: StateFlow<List<InstalledExtension>> = extensionManager.extensions
 
   private val _activeNavTab = MutableStateFlow(MainNavTab.BROWSER)
   val activeNavTab: StateFlow<MainNavTab> = _activeNavTab.asStateFlow()
@@ -130,10 +140,9 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
 
   fun installExtension(uri: Uri) {
     viewModelScope.launch {
-      val res = extensionRepo.installFromUri(uri)
+      val res = extensionManager.installFromUri(uri)
       res.fold(
         onSuccess = { ext ->
-          extHelper.syncBackgroundRunners()
           _statusBanner.value = "Installed ${ext.name} v${ext.version}"
         },
         onFailure = { err ->
@@ -143,17 +152,15 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
     }
   }
 
-  fun toggleExtension(id: String) {
-    extensionRepo.toggleExtension(id)
-    extHelper.syncBackgroundRunners()
+  fun toggleExtension(id: String, enabled: Boolean) {
+    extensionManager.toggleExtension(id, enabled)
   }
 
   fun removeExtension(id: String) {
     if (_selectedPopupExtension.value?.id == id) {
       _selectedPopupExtension.value = null
     }
-    extensionRepo.removeExtension(id)
-    extHelper.syncBackgroundRunners()
+    extensionManager.removeExtension(id)
   }
 
   fun openExtensionPopup(ext: InstalledExtension) {
@@ -164,10 +171,58 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
     _selectedPopupExtension.value = null
   }
 
-  fun createPopupWebView(ext: InstalledExtension): WebView = extHelper.createPopupWebView(ext)
+  @SuppressLint("SetJavaScriptEnabled")
+  fun createPopupWebView(ext: InstalledExtension): WebView {
+    val ctx = getApplication<Application>()
+    return WebView(ctx).apply {
+      setBackgroundColor(0xFF111827.toInt())
+      settings.apply {
+        javaScriptEnabled = true
+        domStorageEnabled = true
+        databaseEnabled = true
+        allowContentAccess = true
+        allowFileAccess = true
+        cacheMode = WebSettings.LOAD_NO_CACHE
+        setSupportZoom(false)
+        builtInZoomControls = false
+        displayZoomControls = false
+      }
+      addJavascriptInterface(
+        ExtensionJsBridge(-1, extensionManager, extensionManager.onExtensionLog),
+        ExtensionJsBridge.JS_BRIDGE_NAME,
+      )
+      if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+        runCatching {
+          WebViewCompat.addDocumentStartJavaScript(
+            this,
+            extensionManager.buildPopupDocumentStartScript(ext),
+            setOf("*"),
+          )
+        }
+      }
+      webChromeClient =
+        object : WebChromeClient() {
+          override fun onConsoleMessage(consoleMessage: ConsoleMessage): Boolean {
+            if (consoleMessage.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
+              extensionManager.onExtensionLog?.invoke(0, "[Popup:${ext.name}] ${consoleMessage.message()}")
+            }
+            return super.onConsoleMessage(consoleMessage)
+          }
+        }
+      webViewClient =
+        object : WebViewClient() {
+          override fun shouldInterceptRequest(
+            view: WebView,
+            request: WebResourceRequest,
+          ): WebResourceResponse? = extensionManager.interceptRequest(request)
+        }
+      val popupRel = (ext.popupPath ?: ext.optionsPath ?: "popup.html").trimStart('/').removePrefix("./")
+      loadUrl("https://${ExtensionManager.VIRTUAL_HOST}/${ext.id}/$popupRel")
+    }
+  }
 
   fun listExtensionFiles(ext: InstalledExtension): List<Pair<String, Long>> =
-    extensionRepo.listExtensionFiles(ext)
+    extensionManager.listExtensionFiles(ext)
 
   fun exportVaultXlsx() {
     viewModelScope.launch {

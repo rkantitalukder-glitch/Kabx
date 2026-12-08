@@ -9,6 +9,8 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ApplicationProvider
 import com.example.engine.ExtensionInjectionHelper
+import com.example.engine.ExtensionJsBridge
+import com.example.engine.ExtensionManager
 import com.example.engine.TabRuntimeBridge
 import com.example.model.CountryOption
 import com.example.model.VaultAccount
@@ -469,6 +471,211 @@ class MetaAutoProTest {
       assertEquals("[]", extHelper.createPageBridge(0).takePortMessages(0, "port_abc"))
 
       extRepo.removeExtension(ext.id)
+    } finally {
+      bridge.destroyAll()
+      extHelper.destroyAll()
+    }
+  }
+
+  @Test
+  fun `extension manager hosts crx2 crx3 zip preserves storage serves virtual assets and bridges tabs`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val vaultRepo = VaultRepository(context)
+    val extRepo = ExtensionRepository(context)
+    val extHelper = ExtensionInjectionHelper(context, extRepo)
+    val extManager = ExtensionManager(context)
+    val bridge = TabRuntimeBridge(context, vaultRepo, extHelper, extManager)
+
+    try {
+      val initialRev = extManager.revision.value
+      val largeSolverScript = "// LARGE_SOLVER_START\n" + "var x = 1;\n".repeat(3000) + "// LARGE_SOLVER_END"
+      assertTrue(largeSolverScript.toByteArray().size > ExtensionManager.LAZY_SCRIPT_THRESHOLD_BYTES)
+
+      val manifest =
+        """
+        {
+          "manifest_version": 3,
+          "name": "Lemur Captcha Host",
+          "version": "3.2.0",
+          "description": "Full extension host test",
+          "icons": { "128": "icons/logo.png" },
+          "action": { "default_popup": "popup/index.html" },
+          "background": {
+            "service_worker": "bg.js",
+            "defaults": { "apiKey": "initial-key", "autoSolve": true }
+          },
+          "declarative_net_request": {
+            "rule_resources": [{ "id": "r1", "enabled": true, "path": "rules.json" }]
+          },
+          "content_scripts": [
+            {
+              "matches": ["*://*.google.com/recaptcha/*", "<all_urls>"],
+              "exclude_matches": ["*://excluded.example/*"],
+              "js": ["small.js", "large_solver.js"],
+              "css": ["style.css"],
+              "run_at": "document_start",
+              "all_frames": true
+            }
+          ]
+        }
+        """.trimIndent()
+
+      val dnrRules =
+        """
+        [
+          {
+            "id": 1,
+            "action": {
+              "type": "redirect",
+              "redirect": {
+                "transform": {
+                  "queryTransform": {
+                    "addOrReplaceParams": [{ "key": "hl", "value": "en" }]
+                  }
+                }
+              }
+            },
+            "condition": {
+              "regexFilter": "google\\.com/recaptcha",
+              "resourceTypes": ["sub_frame"]
+            }
+          }
+        ]
+        """.trimIndent()
+
+      val zipBytes =
+        buildTestZip(
+          mapOf(
+            "manifest.json" to manifest.toByteArray(),
+            "rules.json" to dnrRules.toByteArray(),
+            "icons/logo.png" to byteArrayOf(1, 2, 3, 4),
+            "popup/index.html" to "<html><body>Popup UI</body></html>".toByteArray(),
+            "bg.js" to "chrome.runtime.onInstalled.addListener(() => {});".toByteArray(),
+            "small.js" to "window.__smallLoaded = true;".toByteArray(),
+            "large_solver.js" to largeSolverScript.toByteArray(),
+            "style.css" to ".solver-badge{color:green;}".toByteArray(),
+            "models/captcha.onnx" to byteArrayOf(0x08, 0x09, 0x0A, 0x0B, 0x0C),
+            "models/ort-wasm.wasm" to byteArrayOf(0x00, 0x61, 0x73, 0x6D),
+          )
+        )
+
+      // Test CRX2 header parsing
+      val crx2Header = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN)
+      crx2Header.put("Cr24".toByteArray())
+      crx2Header.putInt(2)
+      crx2Header.putInt(4)
+      crx2Header.putInt(4)
+      crx2Header.putInt(0x01020304)
+      crx2Header.putInt(0x05060708)
+      val crx2Bytes = crx2Header.array() + zipBytes
+
+      val installed = extManager.installFromBytes(crx2Bytes).getOrThrow()
+      assertTrue(installed.directoryPath.contains("/extensions/${installed.id}"))
+      assertEquals("popup/index.html", installed.popupPath)
+      assertTrue(extManager.revision.value > initialRev)
+
+      // Initial storage seeded from background.defaults into storage_local.json
+      val seeded = JSONObject(extManager.storageGet(installed.id, "null"))
+      assertEquals("initial-key", seeded.getString("apiKey"))
+      assertEquals(true, seeded.getBoolean("autoSolve"))
+
+      // Mutate storage and reinstall with new version -> storage_local.json MUST be preserved
+      val bridgeTab0 = ExtensionJsBridge(0, extManager)
+      val bridgeTab1 = ExtensionJsBridge(1, extManager)
+      bridgeTab0.storageSet(installed.id, "{\"apiKey\":\"user-custom-key\",\"customCount\":42}")
+      val updatedManifest = manifest.replace("3.2.0", "3.3.0")
+      val updatedZip =
+        buildTestZip(
+          mapOf(
+            "manifest.json" to updatedManifest.toByteArray(),
+            "rules.json" to dnrRules.toByteArray(),
+            "popup/index.html" to "<html><body>Popup v3.3</body></html>".toByteArray(),
+            "bg.js" to "console.log('updated');".toByteArray(),
+            "small.js" to "window.__smallLoaded = true;".toByteArray(),
+            "large_solver.js" to largeSolverScript.toByteArray(),
+            "style.css" to ".solver-badge{color:green;}".toByteArray(),
+            "models/captcha.onnx" to byteArrayOf(0x08, 0x09, 0x0A, 0x0B, 0x0C),
+            "models/ort-wasm.wasm" to byteArrayOf(0x00, 0x61, 0x73, 0x6D),
+          )
+        )
+      val reinstalled = extManager.installFromBytes(updatedZip).getOrThrow()
+      assertEquals(installed.id, reinstalled.id)
+      assertEquals("3.3.0", reinstalled.version)
+      val preserved = JSONObject(bridgeTab0.storageGet(installed.id, "[\"apiKey\",\"customCount\"]"))
+      assertEquals("user-custom-key", preserved.getString("apiKey"))
+      assertEquals(42, preserved.getInt("customCount"))
+
+      // Verify KV_SET / KV_GET with tab_specific scoping across tab 0 and tab 1
+      bridgeTab0.sendRuntimeMessage(
+        installed.id,
+        """{"type":"KV_SET","key":"token","value":"tab0_secret","tab_specific":true}""",
+      )
+      bridgeTab1.sendRuntimeMessage(
+        installed.id,
+        """{"type":"KV_SET","key":"token","value":"tab1_secret","tab_specific":true}""",
+      )
+      val tab0Res =
+        JSONObject(
+          bridgeTab0.sendRuntimeMessage(installed.id, """{"type":"KV_GET","key":"token","tab_specific":true}""")
+        )
+      val tab1Res =
+        JSONObject(
+          bridgeTab1.sendRuntimeMessage(installed.id, """{"type":"KV_GET","key":"token","tab_specific":true}""")
+        )
+      assertEquals("tab0_secret", tab0Res.getString("value"))
+      assertEquals("tab1_secret", tab1Res.getString("value"))
+
+      // Verify chunked binary/text reads on __AT_EXT_BRIDGE__
+      val meta = JSONObject(bridgeTab0.readAssetMeta(installed.id, "models/captcha.onnx"))
+      assertTrue(meta.getBoolean("exists"))
+      assertEquals(5, meta.getInt("size"))
+      assertEquals("application/octet-stream", meta.getString("mimeType"))
+      val chunkB64 = bridgeTab0.readAssetChunk(installed.id, "models/captcha.onnx", 1, 3)
+      assertEquals("CQoL", chunkB64)
+      assertTrue(bridgeTab0.readTextAsset(installed.id, "large_solver.js").contains("LARGE_SOLVER_END"))
+
+      // Verify virtual server https://ext-assets.local/<extId>/<path> with CORS/CORP & MIME types
+      fun mockReq(url: String): android.webkit.WebResourceRequest =
+        object : android.webkit.WebResourceRequest {
+          override fun getUrl() = android.net.Uri.parse(url)
+          override fun isForMainFrame() = false
+          override fun isRedirect() = false
+          override fun hasGesture() = false
+          override fun getMethod() = "GET"
+          override fun getRequestHeaders() = emptyMap<String, String>()
+        }
+
+      val wasmResp = extManager.interceptRequest(mockReq("https://ext-assets.local/${installed.id}/models/ort-wasm.wasm"))
+      assertNotNull(wasmResp)
+      assertEquals("application/wasm", wasmResp!!.mimeType)
+      assertEquals("*", wasmResp.responseHeaders["Access-Control-Allow-Origin"])
+      assertEquals("cross-origin", wasmResp.responseHeaders["Cross-Origin-Resource-Policy"])
+
+      val onnxResp = extManager.interceptRequest(mockReq("https://ext-assets.local/${installed.id}/models/captcha.onnx"))
+      assertEquals("application/octet-stream", onnxResp!!.mimeType)
+
+      // Verify document_start script embeds small.js, lazy-loads >24KB large_solver.js, includes DNR + chrome.* shims
+      val docScript = extManager.buildDocumentStartScript(0)
+      assertTrue(docScript.contains("__smallLoaded"))
+      assertFalse(docScript.contains("LARGE_SOLVER_END"))
+      assertTrue(docScript.contains("large_solver.js"))
+      assertTrue(docScript.contains("HTMLIFrameElement.prototype"))
+      assertTrue(docScript.contains("window.__atExtFetchPatched"))
+
+      // Verify toggleExtension & live refreshExtensionScripts across initialized tabs
+      bridge.ensureSlotInitialized(0)
+      bridge.ensureSlotInitialized(1)
+      val revBeforeToggle = extManager.revision.value
+      extManager.toggleExtension(installed.id, false)
+      assertTrue(extManager.revision.value > revBeforeToggle)
+      assertFalse(extManager.buildDocumentStartScript(0).contains("__smallLoaded"))
+      bridge.refreshExtensionScripts()
+
+      // Zip Slip rejection
+      val traversalZip = buildTestZip(mapOf("../../escape.js" to "bad".toByteArray()))
+      assertTrue(extManager.installFromBytes(traversalZip).isFailure)
+
+      extManager.removeExtension(installed.id)
     } finally {
       bridge.destroyAll()
       extHelper.destroyAll()

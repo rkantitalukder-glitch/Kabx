@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
 import android.os.Build
+import android.os.Looper
 import android.os.Message
 import android.view.View
 import android.webkit.ConsoleMessage
@@ -20,6 +21,7 @@ import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import androidx.webkit.Profile
 import androidx.webkit.ProfileStore
+import androidx.webkit.ScriptHandler
 import androidx.webkit.WebViewAssetLoader
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
@@ -45,6 +47,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -104,6 +107,7 @@ class TabRuntimeBridge(
   private val context: Context,
   private val vaultRepo: VaultRepository,
   private val extHelper: ExtensionInjectionHelper,
+  val extensionManager: ExtensionManager = ExtensionManager(context),
 ) {
   companion object {
     const val TAB_COUNT = 4
@@ -138,6 +142,8 @@ class TabRuntimeBridge(
   private val popupWebViews = arrayOfNulls<WebView>(TAB_COUNT)
   private val workerWebViews = arrayOfNulls<WebView>(TAB_COUNT)
   private val profiles = arrayOfNulls<Profile>(TAB_COUNT)
+  private val tabScriptHandlers = arrayOfNulls<ScriptHandler>(TAB_COUNT)
+  private val popupScriptHandlers = arrayOfNulls<ScriptHandler>(TAB_COUNT)
 
   private val activeTabIds = IntArray(TAB_COUNT) { idx -> 1000 + idx * 100 }
   private val tabUrls = AtomicReferenceArray(Array(TAB_COUNT) { "about:blank" })
@@ -154,6 +160,14 @@ class TabRuntimeBridge(
     extHelper.onExtensionLog = { slotIdx, msg ->
       appendLog(if (slotIdx in 0 until TAB_COUNT) slotIdx else 0, msg)
     }
+    extensionManager.onExtensionLog = { slotIdx, msg ->
+      appendLog(if (slotIdx in 0 until TAB_COUNT) slotIdx else 0, msg)
+    }
+    scope.launch {
+      extensionManager.revision.drop(1).collect {
+        refreshExtensionScripts()
+      }
+    }
   }
 
   fun getPageContainer(slotIndex: Int): FrameLayout = pageContainers[slotIndex]
@@ -161,6 +175,41 @@ class TabRuntimeBridge(
   fun getWorkerContainer(): FrameLayout = workerContainer
 
   internal fun getPageWebViewForTest(slotIndex: Int): WebView? = pageWebViews.getOrNull(slotIndex)
+
+  fun refreshExtensionScripts() {
+    val task = Runnable {
+      if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return@Runnable
+      for (slot in 0 until TAB_COUNT) {
+        pageWebViews[slot]?.let { wv ->
+          tabScriptHandlers[slot]?.let { runCatching { it.remove() } }
+          tabScriptHandlers[slot] =
+            runCatching {
+              WebViewCompat.addDocumentStartJavaScript(
+                wv,
+                extensionManager.buildDocumentStartScript(slot),
+                setOf("*"),
+              )
+            }.getOrNull()
+        }
+        popupWebViews[slot]?.let { pwv ->
+          popupScriptHandlers[slot]?.let { runCatching { it.remove() } }
+          popupScriptHandlers[slot] =
+            runCatching {
+              WebViewCompat.addDocumentStartJavaScript(
+                pwv,
+                extensionManager.buildDocumentStartScript(slot),
+                setOf("*"),
+              )
+            }.getOrNull()
+        }
+      }
+    }
+    if (Looper.myLooper() == Looper.getMainLooper()) {
+      task.run()
+    } else {
+      pageContainers[0].post(task)
+    }
+  }
 
   fun initializeAllSlots() {
     runCatching { WebView.setWebContentsDebuggingEnabled(true) }
@@ -201,6 +250,10 @@ class TabRuntimeBridge(
   }
 
   private fun closeSlotPopupWebView(slotIndex: Int) {
+    popupScriptHandlers[slotIndex]?.let {
+      popupScriptHandlers[slotIndex] = null
+      runCatching { it.remove() }
+    }
     popupWebViews[slotIndex]?.let { popup ->
       popupWebViews[slotIndex] = null
       pageContainers[slotIndex].removeView(popup)
@@ -214,6 +267,10 @@ class TabRuntimeBridge(
   @SuppressLint("SetJavaScriptEnabled")
   private fun initPageWebView(slotIndex: Int, initialUrl: String = "about:blank") {
     closeSlotPopupWebView(slotIndex)
+    tabScriptHandlers[slotIndex]?.let {
+      tabScriptHandlers[slotIndex] = null
+      runCatching { it.remove() }
+    }
     pageWebViews[slotIndex]?.let { old ->
       extHelper.registerPageWebView(slotIndex, null)
       extHelper.registerTabListener(slotIndex, null)
@@ -259,6 +316,10 @@ class TabRuntimeBridge(
 
         addJavascriptInterface(PageScriptBridge(), "__ExtPageBridge")
         addJavascriptInterface(extHelper.createPageBridge(slotIndex), "__UserExtGlobalBridge")
+        addJavascriptInterface(
+          ExtensionJsBridge(slotIndex, extensionManager, ::appendLog),
+          ExtensionJsBridge.JS_BRIDGE_NAME,
+        )
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
           runCatching {
             WebViewCompat.addDocumentStartJavaScript(
@@ -267,6 +328,14 @@ class TabRuntimeBridge(
               setOf("*"),
             )
           }
+          tabScriptHandlers[slotIndex] =
+            runCatching {
+              WebViewCompat.addDocumentStartJavaScript(
+                this,
+                extensionManager.buildDocumentStartScript(slotIndex),
+                setOf("*"),
+              )
+            }.getOrNull()
         }
 
         extHelper.registerTabListener(
@@ -352,6 +421,10 @@ class TabRuntimeBridge(
                   popupCm.setAcceptCookie(true)
                   popupCm.setAcceptThirdPartyCookies(this, true)
                   addJavascriptInterface(extHelper.createPageBridge(slotIndex), "__UserExtGlobalBridge")
+                  addJavascriptInterface(
+                    ExtensionJsBridge(slotIndex, extensionManager, ::appendLog),
+                    ExtensionJsBridge.JS_BRIDGE_NAME,
+                  )
                   if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
                     runCatching {
                       WebViewCompat.addDocumentStartJavaScript(
@@ -360,6 +433,14 @@ class TabRuntimeBridge(
                         setOf("*"),
                       )
                     }
+                    popupScriptHandlers[slotIndex] =
+                      runCatching {
+                        WebViewCompat.addDocumentStartJavaScript(
+                          this,
+                          extensionManager.buildDocumentStartScript(slotIndex),
+                          setOf("*"),
+                        )
+                      }.getOrNull()
                   }
                   webChromeClient =
                     object : WebChromeClient() {
@@ -373,6 +454,7 @@ class TabRuntimeBridge(
                         v: WebView,
                         request: WebResourceRequest,
                       ): WebResourceResponse? {
+                        extensionManager.interceptRequest(request)?.let { return it }
                         extHelper.maybeInterceptExtensionResource(request)?.let { return it }
                         return extHelper.maybeInterceptSubframeForExtensions(
                           request,
@@ -438,6 +520,7 @@ class TabRuntimeBridge(
               view: WebView,
               request: WebResourceRequest,
             ): WebResourceResponse? {
+              extensionManager.interceptRequest(request)?.let { return it }
               extHelper.maybeInterceptExtensionResource(request)?.let { return it }
 
               val url = request.url?.toString().orEmpty()
@@ -656,6 +739,10 @@ class TabRuntimeBridge(
   fun destroyAll() {
     for (i in 0 until TAB_COUNT) {
       closeSlotPopupWebView(i)
+      tabScriptHandlers[i]?.let {
+        tabScriptHandlers[i] = null
+        runCatching { it.remove() }
+      }
       extHelper.registerPageWebView(i, null)
       extHelper.registerTabListener(i, null)
       pageWebViews[i]?.let { wv ->

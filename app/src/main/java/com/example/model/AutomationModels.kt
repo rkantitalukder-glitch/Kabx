@@ -83,5 +83,8 @@ data class InstalledExtension(
   val backgroundModule: Boolean = false,
   val backgroundPage: String? = null,
   val dnrRedirectRules: List<DnrQueryRedirectRule> = emptyList(),
+  val permissions: List<String> = emptyList(),
+  val defaultLocale: String? = null,
+  val backgroundDefaultsJson: String? = null,
 )
 
